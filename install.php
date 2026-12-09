@@ -632,6 +632,15 @@ CREATE TABLE IF NOT EXISTS login_logs (
         /* ทดสอบ URL แบบซ่อน .php (/news แทน /news.php) แล้วเปิด/ปิดให้อัตโนมัติ
            ถ้าเซิร์ฟเวอร์ไม่รองรับ ระบบจะถอดกฎออกและใช้ .php ตามเดิม — ไม่ทำให้เว็บพัง */
         if (!$errors) {
+            /* apply_pretty_urls() เรียก setting_set() ซึ่งอยู่ใน includes/functions.php
+               (ตัวติดตั้งไม่ได้โหลดไฟล์นั้น) — ประกาศตัวแทนที่ใช้ $pdo ของตัวติดตั้งเอง */
+            if (!function_exists('setting_set')) {
+                function setting_set(string $key, string $val): void {
+                    $GLOBALS['pdo']->prepare('INSERT INTO settings (skey, sval) VALUES (?, ?)
+                                              ON DUPLICATE KEY UPDATE sval = VALUES(sval)')
+                                   ->execute([$key, $val]);
+                }
+            }
             $scheme  = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https' : 'http';
             $selfUrl = $scheme . '://' . ($_SERVER['HTTP_HOST'] ?? 'localhost') . $base;
             $pm = apply_pretty_urls(__DIR__, rtrim($selfUrl, '/'));
