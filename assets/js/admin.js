@@ -403,6 +403,41 @@
     }
   });
 
+  /* ─── แบ่งปันเอกสารข้ามเว็บ: ให้เบราว์เซอร์ของผู้ดูแลดึงข้อมูลแทนเซิร์ฟเวอร์
+     (เครือข่ายหน่วยงานมักปิดการเชื่อมต่อขาออกของเซิร์ฟเวอร์ แต่เบราว์เซอร์ออกได้)
+     ลิงก์แบ่งปันเปิด CORS ไว้ · ไม่ส่งคุกกี้ · ได้ข้อมูลแล้วส่งเข้าฟอร์มของเว็บนี้ให้ตรวจ+บันทึกฝั่งเซิร์ฟเวอร์ ─── */
+  document.addEventListener('click', function (ev) {
+    var btn = ev.target.closest('[data-docshare-fetch]');
+    if (!btn) return;
+    ev.preventDefault();
+    var form = document.getElementById(btn.getAttribute('data-form'));
+    var box = btn.parentNode;
+    var status = box.querySelector('[data-docshare-status]') || box.parentNode.querySelector('[data-docshare-status]');
+    var say = function (t) { if (status) status.textContent = t; };
+    if (!form || !window.fetch) { say('เบราว์เซอร์นี้ไม่รองรับ — ใช้วิธีสำรองด้านล่าง'); return; }
+    btn.disabled = true;
+    say('กำลังดึงข้อมูลผ่านเบราว์เซอร์...');
+    fetch(btn.getAttribute('data-docshare-fetch'), { credentials: 'omit', cache: 'no-store' })
+      .then(function (r) {
+        if (r.status === 404) throw new Error('เว็บต้นทางปิดการแชร์ หรือรหัสในลิงก์ถูกเปลี่ยน');
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.text();
+      })
+      .then(function (t) {
+        var j = JSON.parse(t);
+        if (!j || j.format !== 'alicecms-docshare') throw new Error('ข้อมูลไม่ใช่ลิงก์แบ่งปันเอกสาร');
+        form.querySelector('[name=payload]').value = t;
+        var cat = btn.getAttribute('data-cat');
+        if (cat && form.querySelector('[name=cat_id]')) form.querySelector('[name=cat_id]').value = cat;
+        say('ได้ข้อมูลแล้ว กำลังบันทึก...');
+        form.submit();
+      })
+      .catch(function (e) {
+        btn.disabled = false;
+        say('เบราว์เซอร์ก็ดึงไม่ได้ (' + (e && e.message ? e.message : 'เชื่อมต่อไม่ได้') + ') — ใช้วิธีสำรอง: เปิดลิงก์แล้ววาง/บันทึกเป็นไฟล์');
+      });
+  });
+
   /* ─── คลังสื่อ: โหมดเลือกรูป (ส่งกลับไปยังหน้าที่เปิด) ─── */
   document.querySelectorAll('.media-thumb.pickable').forEach(function (th) {
     function pick() {

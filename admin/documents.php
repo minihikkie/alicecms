@@ -4,6 +4,31 @@ require dirname(__DIR__) . '/includes/init.php';
 require __DIR__ . '/_auth.php';
 require_once APP_ROOT . '/includes/doc-book.php';
 require_once APP_ROOT . '/includes/doc-shelf.php';
+require_once APP_ROOT . '/includes/doc-share.php';
+
+/** หมวดตาม id (null = ไม่พบ/ไม่ระบุ) */
+function doc_cat_row(?int $id): ?array {
+    if (!$id) return null;
+    $st = db()->prepare('SELECT * FROM doc_categories WHERE id = ?');
+    $st->execute([$id]);
+    return $st->fetch() ?: null;
+}
+
+/** เอกสารนี้ซิงก์มาจากเว็บอื่นหรือไม่ (แก้/ลบได้ที่เว็บต้นทางเท่านั้น) */
+function doc_is_remote(int $id): bool {
+    $st = db()->prepare('SELECT COUNT(*) FROM documents WHERE id = ? AND remote_id IS NOT NULL');
+    $st->execute([$id]);
+    return (int)$st->fetchColumn() > 0;
+}
+
+/** ข้อความ JSON จากไฟล์ที่อัปโหลด/ช่องวาง (ใช้กับการซิงก์ด้วยมือ) */
+function doc_share_posted_payload(): string {
+    if (!empty($_FILES['share_file']['tmp_name']) && is_uploaded_file($_FILES['share_file']['tmp_name'])
+        && (int)$_FILES['share_file']['size'] <= DOCSHARE_MAX_BYTES) {
+        return (string)file_get_contents($_FILES['share_file']['tmp_name']);
+    }
+    return trim((string)($_POST['payload'] ?? ''));
+}
 
 /**
  * ข้อมูลเสริมของเอกสารรายฉบับ (ใช้กับหมวดแบบชั้นวาง/หน้ารายละเอียด): ปก · กลุ่ม · วันที่เผยแพร่ · คำอธิบาย
@@ -40,6 +65,8 @@ function doc_extra_save(int $id, bool $withFields): array {
 
 $errors = [];
 $edit = null;
+$sharePending = null;   /* [ลิงก์, ข้อความผิดพลาด] — เซิร์ฟเวอร์ดึงไม่ได้ ให้เบราว์เซอร์ช่วย */
+$sharePreview = null;   /* [ลิงก์, JSON, ข้อมูลที่ตรวจแล้ว] — รอผู้ดูแลยืนยัน */
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     /* ── ลากจัดลำดับเอกสารภายในหมวดที่กำลังดูอยู่ (fetch JSON) ── */
@@ -47,6 +74,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         header('Content-Type: application/json');
         $catRaw = (string)($_POST['cat'] ?? '');
         $catId  = $catRaw === 'none' ? null : ((int)$catRaw ?: null);
+        if (($rc = doc_cat_row($catId)) && docshare_is_mirror($rc)) { echo json_encode(['ok' => false]); exit; }  /* ลำดับตามต้นทาง */
         $ids = json_decode((string)($_POST['order'] ?? '[]'), true) ?: [];
         /* category_id <=> ? กันคนอื่นสั่งลำดับข้ามหมวด (NULL-safe เทียบได้ทั้งกรณีไม่ระบุหมวด) */
         $upd = db()->prepare('UPDATE documents SET sort_order = ? WHERE id = ? AND category_id <=> ?');
@@ -56,9 +84,115 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         exit;
     }
 
+    /* ── แบ่งปันข้ามเว็บ: ดูตัวอย่างก่อนเพิ่มหมวดจากเว็บอื่น ── */
+    $shAct = (string)($_POST['action'] ?? '');
+    if ($shAct === 'share_preview' || $shAct === 'share_add') {
+        $link = docshare_clean_link((string)($_POST['share_link'] ?? ''));
+        $payload = doc_share_posted_payload();
+        if ($link === '') {
+            $errors[] = 'ลิงก์แบ่งปันไม่ถูกต้อง — คัดลอกจากหน้า "เอกสารเผยแพร่" ของเว็บต้นทาง (ช่อง "ลิงก์แบ่งปัน" ในหมวดที่เปิดแชร์) ทั้งบรรทัด';
+        } elseif (docshare_origin($link) === docshare_origin(abs_url(''))) {
+            $errors[] = 'ลิงก์นี้เป็นของเว็บนี้เอง — ใช้กับลิงก์จากเว็บอื่นเท่านั้น';
+        } else {
+            $err = '';
+            if ($payload === '') [$payload, $err] = docshare_http_get(docshare_fetch_url($link));
+            if ($payload === null || $payload === '') {
+                $sharePending = [$link, $err];
+            } else {
+                [$v, $verr] = docshare_validate($payload, $link);
+                $dup = db()->prepare('SELECT name FROM doc_categories WHERE src_url = ?');
+                $dup->execute([$link]);
+                if (!$v) $errors[] = $verr;
+                elseif ($d = $dup->fetchColumn()) $errors[] = 'หมวดนี้ถูกเพิ่มไว้แล้ว (ชื่อในเว็บนี้: «' . $d . '»)';
+                elseif ($shAct === 'share_preview') $sharePreview = [$link, $payload, $v];
+                else {
+                    /* ยืนยันเพิ่ม: เป็นหมวดใหม่ หรือแทนที่หมวดเดิมที่ทำซ้ำไว้ (คงตำแหน่ง/ลิงก์/การแสดงผล) */
+                    $target = (int)($_POST['share_target'] ?? 0);
+                    $follow = !empty($_POST['src_follow']) ? 1 : 0;
+                    $c = $v['category'];
+                    $old = $target > 0 ? doc_cat_row($target) : null;
+                    if ($target > 0 && (!$old || docshare_is_mirror($old))) {
+                        $errors[] = 'ไม่พบหมวดที่จะแทนที่';
+                    } else {
+                        if ($old) {
+                            $cid = (int)$old['id'];
+                            if (($old['layout'] ?? '') === 'book') docbook_backup($old);   /* สำรองสารบัญเดิมไว้ใน storage/ */
+                            /* เอกสารเดิม (ที่ทำซ้ำไว้) → ถังขยะ กู้คืนได้ (คืนมาเป็น "ไม่ระบุหมวด" ไม่ปนกับของต้นทาง) */
+                            $ids = db()->prepare('SELECT id FROM documents WHERE category_id = ? AND remote_id IS NULL');
+                            $ids->execute([$cid]);
+                            $ids = $ids->fetchAll(PDO::FETCH_COLUMN);
+                            db()->prepare('UPDATE documents SET category_id = NULL WHERE category_id = ? AND remote_id IS NULL')->execute([$cid]);
+                            foreach ($ids as $did) trash_delete('documents', (int)$did, $ADMIN['username'] ?? '');
+                            db()->prepare('DELETE FROM doc_toc WHERE category_id = ?')->execute([$cid]);
+                            db()->prepare('UPDATE doc_categories SET src_url = ?, src_follow = ? WHERE id = ?')->execute([$link, $follow, $cid]);
+                            $how = 'แทนที่หมวด «' . $old['name'] . '» (เอกสารเดิม ' . count($ids) . ' รายการอยู่ในถังขยะ)';
+                        } else {
+                            $sort = (int)db()->query('SELECT COALESCE(MAX(sort_order), 0) + 1 FROM doc_categories')->fetchColumn();
+                            db()->prepare('INSERT INTO doc_categories (name, icon, style, layout, intro, cover, sort_order, src_url, src_follow) VALUES (?,?,?,?,?,?,?,?,?)')
+                                ->execute([$c['name'], $c['icon'], $c['style'], $c['layout'], $c['intro'], $c['cover'] ?: null, $sort, $link, $follow]);
+                            $cid = (int)db()->lastInsertId();
+                            $how = 'เพิ่มหมวด «' . $c['name'] . '»';
+                        }
+                        try {
+                            $r = docshare_apply($cid, $v);
+                            log_action('เพิ่มหมวดเอกสารจากเว็บอื่น', $c['name'] . ' ← ' . $v['site']['name']);
+                            flash_set('success', $how . ' จาก ' . $v['site']['name'] . ' แล้ว · ' . docshare_summary($r));
+                            redirect('admin/documents.php');
+                        } catch (Throwable $ex) {
+                            $errors[] = 'บันทึกข้อมูลไม่สำเร็จ: ' . $ex->getMessage();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /* ── ซิงก์ด้วยข้อมูลที่เบราว์เซอร์ดึงมาให้ / ไฟล์ที่อัปโหลด ── */
+    if ($shAct === 'share_payload') {
+        $mc = doc_cat_row((int)($_POST['cat_id'] ?? 0));
+        $payload = doc_share_posted_payload();
+        if ($mc && docshare_is_mirror($mc) && $payload !== '') {
+            [$ok, $msg] = docshare_sync_payload($mc, $payload);
+            if ($ok) log_action('ซิงก์หมวดเอกสารจากเว็บอื่น', $mc['name']);
+            flash_set($ok ? 'success' : 'danger', ($ok ? 'ซิงก์ «' . $mc['name'] . '» แล้ว · ' : 'ซิงก์ «' . $mc['name'] . '» ไม่สำเร็จ: ') . $msg);
+        }
+        redirect('admin/documents.php');
+    }
+
+    /* ── รอบซิงก์อัตโนมัติ ── */
+    if ($shAct === 'share_interval') {
+        setting_set('docshare_interval', (string)max(10, min(1440, (int)($_POST['docshare_interval'] ?? 60))));
+        flash_set('success', 'บันทึกรอบซิงก์อัตโนมัติแล้ว');
+        redirect('admin/documents.php');
+    }
+
     /* ── จัดการหมวด ── */
     if (isset($_POST['cat_action'])) {
         $act = $_POST['cat_action'];
+        $rowCat = doc_cat_row((int)($_POST['cat_id'] ?? 0));
+        $rowMirror = $rowCat && docshare_is_mirror($rowCat);
+        if ($act === 'share_sync' && $rowMirror) {
+            [$ok, $msg] = docshare_sync($rowCat);
+            if ($ok) log_action('ซิงก์หมวดเอกสารจากเว็บอื่น', $rowCat['name']);
+            flash_set($ok ? 'success' : 'danger', $ok ? 'ซิงก์ «' . $rowCat['name'] . '» แล้ว · ' . $msg
+                : 'เซิร์ฟเวอร์ดึงข้อมูลจากเว็บต้นทางไม่ได้: ' . $msg . ' — กดปุ่ม "ดึงผ่านเบราว์เซอร์" ในหมวดนั้นแทน');
+            redirect('admin/documents.php');
+        }
+        if ($act === 'share_file' && $rowMirror) {
+            $payload = doc_share_posted_payload();
+            if ($payload === '') flash_set('danger', 'ยังไม่ได้เลือกไฟล์ข้อมูล');
+            else {
+                [$ok, $msg] = docshare_sync_payload($rowCat, $payload);
+                flash_set($ok ? 'success' : 'danger', ($ok ? 'ซิงก์จากไฟล์แล้ว · ' : 'ซิงก์จากไฟล์ไม่สำเร็จ: ') . $msg);
+            }
+            redirect('admin/documents.php');
+        }
+        if ($act === 'share_rekey' && $rowCat && !$rowMirror) {
+            db()->prepare('UPDATE doc_categories SET share_key = ? WHERE id = ?')->execute([docshare_new_key(), (int)$rowCat['id']]);
+            log_action('ออกรหัสแบ่งปันหมวดเอกสารใหม่', $rowCat['name']);
+            flash_set('success', 'ออกลิงก์แบ่งปันใหม่ของ «' . $rowCat['name'] . '» แล้ว — ลิงก์เดิมใช้ไม่ได้อีก ส่งลิงก์ใหม่ให้เว็บที่ยังต้องการใช้');
+            redirect('admin/documents.php');
+        }
         if ($act === 'add' || $act === 'edit') {
             $cid  = (int)($_POST['cat_id'] ?? 0);
             $name = mb_substr(trim((string)($_POST['cat_name'] ?? '')), 0, 150);
@@ -73,8 +207,26 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $st = db()->prepare('SELECT cover FROM doc_categories WHERE id = ?');
                     $st->execute([$cid]);
                     $oldCover = $st->fetchColumn() ?: null;
+                    /* หมวดจากเว็บอื่นที่ตั้ง "ตามต้นทาง" — ชื่อ/คำอธิบาย/ปกมาจากต้นทาง ไม่รับค่าจากฟอร์ม */
+                    if ($rowMirror && isset($_POST['src_present'])) {
+                        db()->prepare('UPDATE doc_categories SET src_follow = ? WHERE id = ?')->execute([!empty($_POST['src_follow']) ? 1 : 0, $cid]);
+                        $rowCat = doc_cat_row($cid);
+                    }
+                    $follow = $rowMirror && (int)$rowCat['src_follow'] === 1;
+                    if ($follow) { $name = $rowCat['name']; unset($_POST['cat_intro']); $_POST['remove_cover'] = ''; unset($_FILES['cat_cover']); }
                     db()->prepare('UPDATE doc_categories SET name=?, icon=?, style=?, layout=?, sort_order=? WHERE id=?')
                         ->execute([$name, $icon, $style, $layout, $sort, $cid]);
+                    /* เปิด/ปิดการแบ่งปันให้เว็บอื่น (หมวดที่ดึงมาจากเว็บอื่นแชร์ต่อไม่ได้) */
+                    if (!$rowMirror && isset($_POST['share_present'])) {
+                        $on = !empty($_POST['share_on']);
+                        if ($on && ($rowCat['share_key'] ?? '') === '') {
+                            db()->prepare('UPDATE doc_categories SET share_key = ? WHERE id = ?')->execute([docshare_new_key(), $cid]);
+                            log_action('เปิดแบ่งปันหมวดเอกสารให้เว็บอื่น', $name);
+                        } elseif (!$on && ($rowCat['share_key'] ?? '') !== '') {
+                            db()->prepare("UPDATE doc_categories SET share_key = '' WHERE id = ?")->execute([$cid]);
+                            log_action('ปิดแบ่งปันหมวดเอกสาร', $name);
+                        }
+                    }
                 } else {
                     db()->prepare('INSERT INTO doc_categories (name, icon, style, layout, sort_order) VALUES (?,?,?,?,?)')
                         ->execute([$name, $icon, $style, $layout, $sort]);
@@ -108,12 +260,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
         } elseif ($act === 'delete') {
             $cid = (int)($_POST['cat_id'] ?? 0);
+            /* หมวดจากเว็บอื่น: รายการที่ซิงก์มาเป็นสำเนาของเว็บต้นทาง ลบทิ้งได้เลย (กู้หมวดคืน → ซิงก์รอบถัดไปได้กลับมาครบ) */
+            if ($rowMirror) {
+                db()->prepare('DELETE FROM documents WHERE category_id = ? AND remote_id IS NOT NULL')->execute([$cid]);
+                db()->prepare('DELETE FROM doc_toc WHERE category_id = ?')->execute([$cid]);
+            }
             /* เอกสารในหมวดจะกลายเป็น "ทั่วไป" (ไม่ลบไฟล์) */
             db()->prepare('UPDATE documents SET category_id = NULL WHERE category_id = ?')->execute([$cid]);
             if (trash_delete('doc_categories', $cid, $ADMIN['username'] ?? '')) {
                 log_action('ลบหมวดเอกสาร (ลงถังขยะ)', '#' . $cid);
-                flash_set('success', 'ย้ายหมวดลงถังขยะแล้ว (เอกสารในหมวดถูกย้ายเป็นไม่ระบุหมวด) — กู้คืนได้ที่เมนู "ถังขยะ"');
+                flash_set('success', $rowMirror
+                    ? 'นำหมวด «' . $rowCat['name'] . '» ออกจากเว็บนี้แล้ว (เอกสารที่เว็บต้นทางไม่ถูกแตะ) — กู้คืนได้ที่เมนู "ถังขยะ" แล้วระบบจะซิงก์รายการกลับมาให้'
+                    : 'ย้ายหมวดลงถังขยะแล้ว (เอกสารในหมวดถูกย้ายเป็นไม่ระบุหมวด) — กู้คืนได้ที่เมนู "ถังขยะ"');
             }
+            docshare_refresh_hosts();
         }
         redirect('admin/documents.php');
     }
@@ -121,6 +281,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     /* ── อัปโหลดปกเร็ว (แถวในมุมมองแยกหมวด) ── */
     if (($_POST['action'] ?? '') === 'doc_cover') {
         $cid = (int)($_POST['doc_id'] ?? 0);
+        if (doc_is_remote($cid)) { flash_set('danger', 'เอกสารนี้มาจากเว็บอื่น — เปลี่ยนภาพปกที่เว็บต้นทาง'); redirect('admin/documents.php'); }
         $st = db()->prepare('SELECT title FROM documents WHERE id = ?');
         $st->execute([$cid]);
         if ($t = $st->fetchColumn()) {
@@ -134,6 +295,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     /* ── ลบเอกสาร ── */
     if (isset($_POST['delete_id'])) {
         $id = (int)$_POST['delete_id'];
+        if (doc_is_remote($id)) { flash_set('danger', 'เอกสารนี้มาจากเว็บอื่น — ลบที่เว็บต้นทาง (หรือลบทั้งหมวดออกจากเว็บนี้)'); redirect('admin/documents.php'); }
         if (trash_delete('documents', $id, $ADMIN['username'] ?? '')) {
             log_action('ลบเอกสาร (ลงถังขยะ)', '#' . $id);
             flash_set('success', 'ย้ายเอกสารลงถังขยะแล้ว — กู้คืนได้ที่เมนู "ถังขยะ"');
@@ -141,13 +303,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         redirect('admin/documents.php' . (($_POST['back_qs'] ?? '') !== '' ? '?' . $_POST['back_qs'] : ''));
     }
 
-    /* ── เพิ่ม/แก้ไขเอกสาร ── */
+    /* ── เพิ่ม/แก้ไขเอกสาร ── (ข้ามเมื่อเป็นคำขอดูตัวอย่าง/เพิ่มหมวดจากเว็บอื่นที่ยังไม่ผ่าน — หน้าแสดงผลต่อพร้อมข้อความ) */
+    if (!in_array($shAct, ['share_preview', 'share_add'], true)) {
     $id     = (int)($_POST['id'] ?? 0);
     $title  = mb_substr(trim((string)($_POST['title'] ?? '')), 0, 250);
     $catId  = (int)($_POST['category_id'] ?? 0) ?: null;
     $extUrl = ext_link_clean((string)($_POST['ext_url'] ?? ''));
 
     if ($title === '') $errors[] = 'กรุณากรอกชื่อเอกสาร';
+    if ($id > 0 && doc_is_remote($id)) $errors[] = 'เอกสารนี้มาจากเว็บอื่น — แก้ไขที่เว็บต้นทาง แล้วระบบจะซิงก์มาให้เอง';
+    if (($tc = doc_cat_row($catId)) && docshare_is_mirror($tc)) $errors[] = 'หมวด «' . $tc['name'] . '» ดึงมาจากเว็บอื่น — เพิ่มเอกสารที่เว็บต้นทาง';
 
     $file = null;
     if (!$errors) {
@@ -194,12 +359,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
         redirect('admin/documents.php' . (($_POST['back_qs'] ?? '') !== '' ? '?' . $_POST['back_qs'] : ''));
     }
+    }
 }
 
 if (isset($_GET['edit'])) {
     $st = db()->prepare('SELECT * FROM documents WHERE id = ?');
     $st->execute([(int)$_GET['edit']]);
     $edit = $st->fetch();
+    if ($edit && $edit['remote_id'] !== null) {
+        flash_set('danger', 'เอกสาร "' . mb_strimwidth($edit['title'], 0, 50, '…') . '" ซิงก์มาจากเว็บอื่น — แก้ไขที่เว็บต้นทาง');
+        redirect('admin/documents.php');
+    }
 }
 
 $cats = db()->query('SELECT c.*, (SELECT COUNT(*) FROM documents d WHERE d.category_id = c.id) AS n
@@ -235,9 +405,102 @@ if ($isFiltered) {
                          ORDER BY d.sort_order ASC, d.id DESC LIMIT ' . $per . ' OFFSET ' . (($page - 1) * $per))->fetchAll();
 }
 
+/* หมวดจากเว็บอื่น: เปิด connect-src ให้ปุ่ม "ดึงผ่านเบราว์เซอร์" เรียกลิงก์แบ่งปันของต้นทางได้ */
+$shareHosts = docshare_hosts();
+$connectHosts = $shareHosts;
+if ($sharePending) $connectHosts[] = docshare_origin($sharePending[0]);
+csp_send($shareHosts, $connectHosts);
+docshare_maybe_sync_later();
+$mirrorCount = count(array_filter($cats, 'docshare_is_mirror'));
+$localCats = array_values(array_filter($cats, fn($c) => !docshare_is_mirror($c)));
+$docRemote = fn(array $d) => isset($d['remote_id']) && $d['remote_id'] !== null;
+
+/** การ์ด "เพิ่มหมวดจากเว็บอื่น" — ช่องวางลิงก์ / ดึงผ่านเบราว์เซอร์ / ตัวอย่างก่อนยืนยัน */
+$shareCard = function () use ($sharePending, $sharePreview, $localCats, $mirrorCount): void { ?>
+<div class="card mb-2 dshare-card" id="share-add">
+  <div class="section-head" style="margin-bottom:8px;">
+    <div><span class="tag">SHARED</span><h3>เพิ่มหมวดจากเว็บอื่น</h3>
+    <p>นำหมวดเอกสารของหน่วยงานอื่นที่ใช้ระบบนี้มาแสดง โดยไม่ต้องอัปโหลดซ้ำ — แก้ไขที่เว็บเจ้าของที่เดียว เว็บนี้อัปเดตตามเอง ·
+       ขอ "ลิงก์แบ่งปัน" จากผู้ดูแลเว็บต้นทาง (หน้าเอกสารเผยแพร่ → หมวด → <b>แบ่งปันให้เว็บอื่น</b>)</p></div>
+  </div>
+  <?php if ($sharePreview): [$pl, $pj, $pv] = $sharePreview; $pc = $pv['category'];
+    $tocN = 0; $cnt = function ($l) use (&$cnt, &$tocN) { foreach ($l as $i) { if (is_array($i)) { $tocN++; $cnt($i['children'] ?? []); } } }; $cnt($pv['toc']); ?>
+  <form method="post" action="" class="dshare-preview">
+    <?= csrf_field() ?>
+    <input type="hidden" name="action" value="share_add">
+    <input type="hidden" name="share_link" value="<?= e($pl) ?>">
+    <textarea name="payload" hidden><?= e($pj) ?></textarea>
+    <div class="dshare-pv">
+      <span class="dcat-thumb<?= $pc['cover'] ? ' has-img' : '' ?>" style="width:72px;height:96px;"><?php if ($pc['cover']): ?><img src="<?= e($pc['cover']) ?>" alt=""><?php else: ?><span class="material-symbols-rounded"><?= e($pc['icon']) ?></span><?php endif; ?></span>
+      <div>
+        <div class="text-muted" style="font-size:13px;">จาก <b><?= e($pv['site']['name']) ?></b> · <?= e(docshare_origin($pl)) ?></div>
+        <h4 style="margin:2px 0 4px;"><?= e($pc['name']) ?></h4>
+        <div style="font-size:13.5px;"><?= number_format(count($pv['documents'])) ?> เอกสาร<?= $tocN ? ' · สารบัญ ' . number_format($tocN) . ' หัวข้อ' : '' ?> ·
+          รูปแบบ <?= e(['list' => 'รายการ', 'book' => 'สารบัญแบบหนังสือ', 'shelf' => 'ชั้นวางแบบมีปก'][$pc['layout']]) ?></div>
+        <?php if ($pc['intro'] !== ''): ?><p class="text-muted" style="font-size:13px;margin:6px 0 0;"><?= e(mb_strimwidth($pc['intro'], 0, 220, '…')) ?></p><?php endif; ?>
+      </div>
+    </div>
+    <label>นำมาแสดงเป็น</label>
+    <select name="share_target" class="mb-1">
+      <option value="0">หมวดใหม่</option>
+      <?php foreach ($localCats as $lc): ?>
+      <option value="<?= (int)$lc['id'] ?>">แทนที่หมวดเดิม «<?= e($lc['name']) ?>» (<?= (int)$lc['n'] ?> เอกสาร → ถังขยะ กู้คืนได้)</option>
+      <?php endforeach; ?>
+    </select>
+    <p class="text-muted" style="font-size:12.5px;margin:0 0 8px;">"แทนที่หมวดเดิม" ใช้กับหมวดที่เคยอัปโหลดซ้ำไว้ — คงตำแหน่ง ลิงก์เดิม และการตั้งค่าการแสดงผลไว้ เอกสารที่ทำซ้ำไว้ย้ายลงถังขยะ</p>
+    <label class="dbk-radio mb-2"><input type="checkbox" name="src_follow" value="1" checked> ใช้ชื่อหมวด คำอธิบาย และภาพปกตามเว็บต้นทาง (ต้นทางแก้ → เปลี่ยนตาม)</label>
+    <div class="flex gap-1" style="flex-wrap:wrap;">
+      <button class="btn primary" type="submit"><span class="material-symbols-rounded icon-sm">add_link</span>ยืนยันนำมาแสดง</button>
+      <a class="btn" href="<?= e(url('admin/documents.php')) ?>">ยกเลิก</a>
+    </div>
+  </form>
+  <?php else: ?>
+  <form method="post" action="" id="dshAddForm" enctype="multipart/form-data">
+    <?= csrf_field() ?>
+    <input type="hidden" name="action" value="share_preview">
+    <label>ลิงก์แบ่งปันจากเว็บต้นทาง</label>
+    <div class="flex gap-1" style="flex-wrap:wrap;">
+      <input type="url" name="share_link" value="<?= e($sharePending[0] ?? '') ?>" required style="flex:1;min-width:260px;" placeholder="https://เว็บต้นทาง/doc-share.php?c=3&amp;k=...">
+      <button class="btn primary" type="submit"><span class="material-symbols-rounded icon-sm">travel_explore</span>ตรวจลิงก์ · ดูตัวอย่าง</button>
+    </div>
+    <?php if ($sharePending): ?>
+    <div class="alert warning mt-2 dshare-fallback"><span class="material-symbols-rounded">wifi_off</span>
+      <div>
+        <b>เซิร์ฟเวอร์ของเว็บนี้ดึงข้อมูลจากเว็บต้นทางไม่ได้</b> <span class="text-muted">(<?= e($sharePending[1]) ?>)</span><br>
+        มักเกิดจากเครือข่ายหน่วยงานปิดการเชื่อมต่อขาออก — ให้เบราว์เซอร์ของคุณดึงแทนได้:
+        <div class="mt-1"><button class="btn small primary" type="button" data-docshare-fetch="<?= e(docshare_fetch_url($sharePending[0])) ?>" data-form="dshAddForm">
+          <span class="material-symbols-rounded icon-sm">download</span>ดึงผ่านเบราว์เซอร์</button> <span class="text-muted" data-docshare-status style="font-size:13px;"></span></div>
+        <details class="mt-1"><summary style="cursor:pointer;font-size:13px;">วิธีสำรอง: เปิดลิงก์เอง แล้ววางข้อมูล</summary>
+          <p style="font-size:13px;margin:6px 0;">เปิด <a href="<?= e($sharePending[0]) ?>" target="_blank" rel="noopener">ลิงก์แบ่งปัน</a> ในแท็บใหม่ → กด Ctrl+A, Ctrl+C แล้ววางที่ช่องนี้ (หรือบันทึกเป็นไฟล์แล้วเลือกไฟล์)</p>
+          <textarea name="payload" rows="3" placeholder='{"format":"alicecms-docshare", ...}'></textarea>
+          <input type="file" name="share_file" accept=".json,application/json,text/plain" class="mt-1">
+          <button class="btn small mt-1" type="submit">ตรวจข้อมูลที่วาง</button>
+        </details>
+      </div>
+    </div>
+    <?php else: ?><textarea name="payload" hidden></textarea><?php endif; ?>
+  </form>
+  <?php endif; ?>
+  <?php if ($mirrorCount > 0): ?>
+  <form method="post" action="" class="flex gap-1 items-center mt-2 dshare-interval">
+    <?= csrf_field() ?><input type="hidden" name="action" value="share_interval">
+    <span class="material-symbols-rounded icon-sm" style="color:var(--muted);">sync</span>
+    <span style="font-size:13.5px;">ซิงก์หมวดจากเว็บอื่นอัตโนมัติทุก</span>
+    <input type="number" name="docshare_interval" value="<?= docshare_interval() ?>" min="10" max="1440" class="sort-input" style="width:80px;"> <span style="font-size:13.5px;">นาที</span>
+    <button class="btn small" type="submit">บันทึก</button>
+    <span class="text-muted" style="font-size:12.5px;">ทำงานเองตอนมีคนเปิดหน้าเว็บ ไม่ต้องตั้ง cron</span>
+  </form>
+  <?php endif; ?>
+</div>
+<?php };
+
 $admin_title = 'เอกสารเผยแพร่';
 require __DIR__ . '/_top.php';
 ?>
+<?php if ($sharePending || $sharePreview) $shareCard(); ?>
+<form method="post" action="" id="dshPayloadForm" hidden>
+  <?= csrf_field() ?><input type="hidden" name="action" value="share_payload"><input type="hidden" name="cat_id" value="0"><textarea name="payload"></textarea>
+</form>
 <?php if ($errors): ?>
 <div class="alert danger"><span class="material-symbols-rounded">error</span>
   <div><?php foreach ($errors as $er): ?><div><?= e($er) ?></div><?php endforeach; ?></div>
@@ -260,7 +523,7 @@ require __DIR__ . '/_top.php';
       <label>หมวด</label>
       <select name="category_id" class="mb-2">
         <option value="0">— ไม่ระบุหมวด —</option>
-        <?php foreach ($cats as $c): ?>
+        <?php foreach ($localCats as $c): /* หมวดจากเว็บอื่นเพิ่มเอกสารที่เว็บต้นทาง */ ?>
         <option value="<?= (int)$c['id'] ?>" <?= (int)($edit['category_id'] ?? 0) === (int)$c['id'] ? 'selected' : '' ?>><?= e($c['name']) ?></option>
         <?php endforeach; ?>
       </select>
@@ -312,12 +575,14 @@ require __DIR__ . '/_top.php';
       <p>คลิกช่องไอคอนเพื่อเลือกจากรายการ หรือพิมพ์ชื่อไอคอนจาก Material Symbols เองก็ได้ ·
          หมวดที่เป็น "เล่ม" (เช่น ประมวลระเบียบ) เลือก <b>สารบัญแบบหนังสือ</b> แล้วกด <b>จัดการสารบัญ</b> เพื่อจัดเป็น ลักษณะ → บท → ฉบับแก้ไข</p></div>
     </div>
-    <?php foreach ($cats as $c): ?>
-    <form method="post" action="" enctype="multipart/form-data" class="flex gap-1 items-center mb-1 dcat-row" style="flex-wrap:wrap;">
+    <?php foreach ($cats as $c): $isMirror = docshare_is_mirror($c); $follow = $isMirror && (int)($c['src_follow'] ?? 1) === 1; ?>
+    <form method="post" action="" enctype="multipart/form-data" class="flex gap-1 items-center mb-1 dcat-row<?= $isMirror ? ' is-mirror' : '' ?>" style="flex-wrap:wrap;">
       <?= csrf_field() ?>
       <input type="hidden" name="cat_id" value="<?= (int)$c['id'] ?>">
       <span class="dcat-thumb<?= !empty($c['cover']) ? ' has-img' : '' ?>" title="<?= !empty($c['cover']) ? 'มีภาพปก' : 'ยังไม่มีภาพปก' ?>"><?php if (!empty($c['cover'])): ?><img src="<?= e(url($c['cover'])) ?>" alt="" loading="lazy"><?php else: ?><span class="material-symbols-rounded icon-sm"><?= e($c['icon'] ?: 'folder') ?></span><?php endif; ?></span>
-      <input type="text" name="cat_name" value="<?= e($c['name']) ?>" style="flex:1;min-width:120px;padding:8px 12px;">
+      <input type="text" name="cat_name" value="<?= e($c['name']) ?>" style="flex:1;min-width:120px;padding:8px 12px;"<?= $follow ? ' readonly title="ชื่อตามเว็บต้นทาง — ปิด &quot;ตามต้นทาง&quot; ในแผงด้านล่างถ้าต้องการตั้งชื่อเอง"' : '' ?>>
+      <?php if ($isMirror): ?><span class="dshare-chip<?= ($c['src_error'] ?? '') !== '' ? ' is-err' : '' ?>" title="<?= e(($c['src_error'] ?? '') !== '' ? 'ซิงก์ล่าสุดไม่สำเร็จ: ' . $c['src_error'] : 'ดึงมาจากเว็บอื่น') ?>"><span class="material-symbols-rounded icon-sm"><?= ($c['src_error'] ?? '') !== '' ? 'sync_problem' : 'cloud_sync' ?></span><?= e(mb_strimwidth($c['src_name'] ?: docshare_origin($c['src_url']), 0, 28, '…')) ?></span>
+      <?php elseif (($c['share_key'] ?? '') !== ''): ?><span class="dshare-chip is-out" title="เปิดให้เว็บอื่นนำไปแสดง"><span class="material-symbols-rounded icon-sm">share</span>แชร์อยู่</span><?php endif; ?>
       <div class="icon-pick-wrap">
         <span class="material-symbols-rounded icon-pick-preview" data-icon-preview><?= e($c['icon'] ?: 'folder') ?></span>
         <input type="text" name="cat_icon" value="<?= e($c['icon']) ?>" data-icon-input data-icon-default="folder" style="width:130px;padding:8px 12px;" placeholder="ไอคอน" autocomplete="off">
@@ -334,13 +599,56 @@ require __DIR__ . '/_top.php';
       </select>
       <input type="number" name="cat_sort" value="<?= (int)$c['sort_order'] ?>" class="sort-input" title="ลำดับ">
       <button class="btn small" type="submit" name="cat_action" value="edit">บันทึก</button>
-      <button class="btn small danger" type="submit" name="cat_action" value="delete" data-confirm="ลบหมวด «<?= e($c['name']) ?>»? เอกสาร <?= (int)$c['n'] ?> รายการจะถูกย้ายเป็นไม่ระบุหมวด">ลบ</button>
-      <?php if (($c['layout'] ?? '') === 'book'): ?>
+      <button class="btn small danger" type="submit" name="cat_action" value="delete" data-confirm="<?= $isMirror ? 'นำหมวด «' . e($c['name']) . '» ออกจากเว็บนี้? รายการที่ซิงก์มาจะหายไป (เอกสารที่เว็บต้นทางไม่ถูกแตะ)' : 'ลบหมวด «' . e($c['name']) . '»? เอกสาร ' . (int)$c['n'] . ' รายการจะถูกย้ายเป็นไม่ระบุหมวด' ?>">ลบ</button>
+      <?php if (($c['layout'] ?? '') === 'book' && !$isMirror): ?>
       <a class="btn small primary" href="<?= e(url('admin/doc-book.php?cat=' . (int)$c['id'])) ?>"><span class="material-symbols-rounded icon-sm">menu_book</span>จัดการสารบัญ</a>
       <?php endif; ?>
       <details class="dcat-more">
-        <summary><span class="material-symbols-rounded icon-sm">tune</span>ภาพปก · คำอธิบาย · การแสดงผล<?= !empty($c['cover']) ? ' <span class="badge success" style="font-size:11px;">มีภาพปก</span>' : '' ?></summary>
+        <summary><span class="material-symbols-rounded icon-sm">tune</span><?= $isMirror ? 'การซิงก์ · การแสดงผล' : 'ภาพปก · คำอธิบาย · การแสดงผล · แบ่งปัน' ?><?= !empty($c['cover']) ? ' <span class="badge success" style="font-size:11px;">มีภาพปก</span>' : '' ?></summary>
         <div class="dcat-more-in">
+          <?php if ($isMirror): /* ───── หมวดที่ดึงมาจากเว็บอื่น ───── */ ?>
+          <div class="dshare-box">
+            <b><span class="material-symbols-rounded icon-sm">cloud_sync</span>ดึงมาจาก <?= e($c['src_name'] ?: docshare_origin($c['src_url'])) ?></b>
+            <p class="text-muted" style="font-size:12.5px;margin:0;">เอกสาร สารบัญ และไฟล์อยู่ที่เว็บต้นทาง — แก้ไขที่นั่นแล้วเว็บนี้ซิงก์ตามเอง (ทุก <?= docshare_interval() ?> นาที) · ปรับรูปแบบ ลำดับ และการแสดงผลของเว็บนี้ได้ตามปกติ</p>
+            <div style="font-size:13px;">
+              ซิงก์สำเร็จล่าสุด: <b><?= !empty($c['src_synced_at']) ? e(thai_date($c['src_synced_at']) . ' ' . date('H:i', strtotime($c['src_synced_at']))) . ' น.' : 'ยังไม่เคย' ?></b>
+              <?php if (($c['src_error'] ?? '') !== ''): ?><div class="dshare-err"><span class="material-symbols-rounded icon-sm">error</span>ครั้งล่าสุดไม่สำเร็จ: <?= e($c['src_error']) ?> — ยังแสดงข้อมูลชุดล่าสุดต่อไป</div><?php endif; ?>
+            </div>
+            <div class="flex gap-1 items-center" style="flex-wrap:wrap;">
+              <button class="btn small primary" type="submit" name="cat_action" value="share_sync"><span class="material-symbols-rounded icon-sm">sync</span>ซิงก์เดี๋ยวนี้</button>
+              <button class="btn small" type="button" data-docshare-fetch="<?= e(docshare_fetch_url($c['src_url'])) ?>" data-form="dshPayloadForm" data-cat="<?= (int)$c['id'] ?>" title="ใช้เมื่อเซิร์ฟเวอร์ต่อเน็ตออกไปไม่ได้"><span class="material-symbols-rounded icon-sm">language</span>ดึงผ่านเบราว์เซอร์</button>
+              <a class="btn small ghost" href="<?= e($c['src_home'] ?: docshare_origin($c['src_url']) . '/') ?>" target="_blank" rel="noopener"><span class="material-symbols-rounded icon-sm">open_in_new</span>เว็บต้นทาง</a>
+              <span class="text-muted" data-docshare-status style="font-size:12.5px;"></span>
+            </div>
+            <details><summary style="cursor:pointer;font-size:12.5px;">วิธีสำรอง: ซิงก์จากไฟล์ข้อมูล</summary>
+              <p style="font-size:12.5px;margin:6px 0;">เปิด <a href="<?= e($c['src_url']) ?>" target="_blank" rel="noopener">ลิงก์แบ่งปัน</a> บันทึกหน้าเป็นไฟล์ (Ctrl+S) แล้วเลือกไฟล์ที่นี่</p>
+              <input type="file" name="share_file" accept=".json,application/json,text/plain">
+              <button class="btn small mt-1" type="submit" name="cat_action" value="share_file">ซิงก์จากไฟล์</button>
+            </details>
+            <input type="hidden" name="src_present" value="1">
+            <label class="dbk-radio"><input type="checkbox" name="src_follow" value="1" <?= $follow ? 'checked' : '' ?>> ใช้ชื่อหมวด คำอธิบาย และภาพปกตามเว็บต้นทาง</label>
+          </div>
+          <?php else: /* ───── แบ่งปันหมวดนี้ให้เว็บอื่น ───── */ $shLink = docshare_link($c); ?>
+          <div class="dshare-box">
+            <b><span class="material-symbols-rounded icon-sm">share</span>แบ่งปันให้เว็บอื่น</b>
+            <input type="hidden" name="share_present" value="1">
+            <label class="dbk-radio"><input type="checkbox" name="share_on" value="1" <?= $shLink !== '' ? 'checked' : '' ?>> อนุญาตให้เว็บอื่นที่ใช้ระบบนี้นำหมวดนี้ไปแสดง (กด "บันทึก" ของแถวนี้)</label>
+            <?php if ($shLink !== ''): $pulls = docshare_pulls((int)$c['id']); ?>
+            <label style="font-size:12.5px;">ลิงก์แบ่งปัน — ส่งให้ผู้ดูแลเว็บที่ต้องการนำไปแสดง</label>
+            <div class="flex gap-1" style="flex-wrap:wrap;">
+              <input type="text" value="<?= e($shLink) ?>" readonly style="flex:1;min-width:220px;font-size:12.5px;" aria-label="ลิงก์แบ่งปัน">
+              <button class="btn small" type="button" data-copy="<?= e($shLink) ?>"><span class="material-symbols-rounded icon-sm">content_copy</span>คัดลอก</button>
+              <button class="btn small ghost" type="submit" name="cat_action" value="share_rekey" data-confirm="ออกลิงก์ใหม่? เว็บที่ใช้ลิงก์เดิมจะดึงข้อมูลต่อไม่ได้ จนกว่าจะได้ลิงก์ใหม่"><span class="material-symbols-rounded icon-sm">key</span>ออกลิงก์ใหม่</button>
+            </div>
+            <?php if ($pulls): ?>
+            <div style="font-size:12.5px;"><span class="text-muted">เว็บที่ดึงไป:</span>
+              <?php foreach ($pulls as $pu): ?><span class="dshare-pull"><?= e($pu['site']) ?> <span class="text-muted">· ล่าสุด <?= e(thai_date($pu['last_at']) . ' ' . date('H:i', strtotime($pu['last_at']))) ?></span></span><?php endforeach; ?>
+            </div>
+            <?php else: ?><p class="text-muted" style="font-size:12.5px;margin:0;">ยังไม่มีเว็บใดดึงไป</p><?php endif; ?>
+            <?php endif; ?>
+            <p class="text-muted" style="font-size:12px;margin:0;">ส่งออกเฉพาะข้อมูลที่แสดงบนหน้าเว็บอยู่แล้ว · ปิดสวิตช์หรือออกลิงก์ใหม่ = เว็บที่ดึงไปจะซิงก์ต่อไม่ได้ทันที (ยังแสดงชุดล่าสุดที่เคยดึงไป จนกว่าเขาจะลบหมวด)</p>
+          </div>
+          <?php endif; ?>
           <?php $vc = docshelf_conf($c); ?>
           <div class="dcat-vc">
             <b>การแสดงผล</b>
@@ -387,6 +695,9 @@ require __DIR__ . '/_top.php';
             </div>
             <?php endfor; ?>
           </div>
+          <?php if ($follow): ?>
+          <p class="text-muted" style="font-size:12.5px;margin:0;">ภาพปกและคำอธิบายใต้ชื่อหมวดใช้ตามเว็บต้นทาง — ปิด "ใช้ชื่อหมวด คำอธิบาย และภาพปกตามเว็บต้นทาง" ด้านบนแล้วบันทึก ถ้าต้องการตั้งเอง</p>
+          <?php else: ?>
           <div>
             <label>ภาพปก <span class="text-muted">(แนวตั้ง 3:4 · แนะนำ 900 × 1200 px · JPG/WebP)</span></label>
             <input type="file" name="cat_cover" accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp">
@@ -396,6 +707,7 @@ require __DIR__ . '/_top.php';
             <label>คำอธิบายใต้ชื่อหมวด <span class="text-muted">(ไม่บังคับ · ไม่เกิน 600 ตัวอักษร)</span></label>
             <textarea name="cat_intro" rows="2" maxlength="600" placeholder="อธิบายสั้นๆ ว่าหมวดนี้รวบรวมเอกสารอะไร"><?= e($c['intro'] ?? '') ?></textarea>
           </div>
+          <?php endif; ?>
           <p class="text-muted" style="font-size:12px;margin:0;">กด "บันทึก" ของแถวนี้เพื่อบันทึก · ภาพปกแสดงที่หัวหน้าหมวดและการ์ดหมวดบนหน้าแรก ทั้งแบบรายการและแบบสารบัญ</p>
         </div>
       </details>
@@ -420,6 +732,8 @@ require __DIR__ . '/_top.php';
   </div>
 </div>
 
+<?php if (!$sharePending && !$sharePreview) $shareCard(); ?>
+
 <!-- รายการเอกสาร -->
 <div class="card">
   <div class="section-head" style="margin-bottom:8px;">
@@ -442,7 +756,20 @@ require __DIR__ . '/_top.php';
   <?php if ($isFiltered): /* ───── โหมดลากจัดลำดับ (ทั้งหมวด ไม่แบ่งหน้า) ───── */
     $catLabel = $filterIsNone ? 'ไม่ระบุหมวด' : (array_values(array_filter($cats, fn($c) => (int)$c['id'] === $filterCatId))[0]['name'] ?? '');
   ?>
-  <?php if ($catDocs): ?>
+  <?php $filterMirror = ($fc = doc_cat_row($filterCatId)) && docshare_is_mirror($fc); ?>
+  <?php if ($catDocs && $filterMirror): ?>
+  <p class="text-muted mb-1" style="font-size:13px;"><span class="material-symbols-rounded icon-sm" style="vertical-align:-4px;">cloud_sync</span> หมวด «<?= e($catLabel) ?>» ดึงมาจาก <?= e($fc['src_name'] ?: docshare_origin($fc['src_url'])) ?> (<?= count($catDocs) ?> รายการ) — ลำดับและเนื้อหาตามเว็บต้นทาง</p>
+  <ul class="doc-sort">
+    <?php foreach ($catDocs as $d): ?>
+    <li class="doc-li"><div class="doc-row">
+      <span class="dcat-thumb<?= !empty($d['cover']) ? ' has-img' : '' ?>"><?php if (!empty($d['cover'])): ?><img src="<?= e(url($d['cover'])) ?>" alt="" loading="lazy"><?php else: ?><span class="material-symbols-rounded icon-sm">description</span><?php endif; ?></span>
+      <span class="doc-name"><?= e(mb_strimwidth($d['title'], 0, 70, '…')) ?></span>
+      <span class="badge" style="font-size:11px;"><?= e(strtoupper((string)$d['ext'])) ?></span>
+      <span class="doc-actions"><a class="btn small" href="<?= e(url('download.php?id=' . $d['id'])) ?>" target="_blank" rel="noopener"><span class="material-symbols-rounded icon-sm">open_in_new</span></a></span>
+    </div></li>
+    <?php endforeach; ?>
+  </ul>
+  <?php elseif ($catDocs): ?>
   <div id="docSort" data-sortlist data-endpoint="documents.php" data-csrf="<?= e(csrf_token()) ?>" data-cat="<?= e($filterCat) ?>">
     <p class="text-muted mb-1" style="font-size:13px;">หมวด «<?= e($catLabel) ?>» (<?= count($catDocs) ?> รายการ) — ลากไอคอน <span class="material-symbols-rounded icon-sm" style="vertical-align:-4px;">drag_indicator</span> เพื่อจัดลำดับ</p>
     <ul class="doc-sort">
@@ -486,17 +813,21 @@ require __DIR__ . '/_top.php';
     <tr>
       <td style="max-width:300px;"><?= e(mb_strimwidth($d['title'], 0, 70, '…')) ?></td>
       <td><span class="badge" style="font-size:11px;"><?= e($d['cat_name'] ?: 'ไม่ระบุ') ?></span></td>
-      <td class="lr-date"><?= e(strtoupper((string)$d['ext'])) ?> · <?= e(format_bytes((int)$d['file_size'])) ?></td>
+      <td class="lr-date"><?= e(strtoupper((string)$d['ext'])) ?><?= (int)$d['file_size'] > 0 ? ' · ' . e(format_bytes((int)$d['file_size'])) : '' ?></td>
       <td class="lr-date"><?= number_format((int)$d['downloads']) ?></td>
       <td class="lr-date" style="white-space:nowrap;"><?= e(thai_date($d['created_at'])) ?></td>
       <td style="white-space:nowrap;">
         <a class="btn small" href="<?= e(url('download.php?id=' . $d['id'])) ?>"><span class="material-symbols-rounded icon-sm">download</span></a>
+        <?php if ($docRemote($d)): ?>
+        <span class="dshare-chip" title="แก้ไข/ลบที่เว็บต้นทาง"><span class="material-symbols-rounded icon-sm">cloud_sync</span>จากเว็บอื่น</span>
+        <?php else: ?>
         <a class="btn small" href="<?= e(url('admin/documents.php?edit=' . $d['id'])) ?>">แก้ไข</a>
         <form method="post" action="" style="display:inline;">
           <?= csrf_field() ?>
           <input type="hidden" name="delete_id" value="<?= (int)$d['id'] ?>">
           <button class="btn small danger" type="submit" data-confirm="ยืนยันลบเอกสารนี้? ไฟล์จะถูกลบถาวร">ลบ</button>
         </form>
+        <?php endif; ?>
       </td>
     </tr>
     <?php endforeach; ?>

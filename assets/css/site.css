@@ -1721,3 +1721,11 @@ mark.bk-mark { background: color-mix(in srgb, var(--gold) 38%, transparent); col
 /* ── กล่องตัวเลขที่ผู้ดูแลเลือกเอง (v1.65.0): สีฟ้า = ผู้เข้าชม · วันที่ใช้ตัวเล็กลงให้พอดีกล่อง ── */
 .bk-stats dd.blue { color: var(--blue-ink, var(--blue)); }
 .bk-stats dd.date { font-size: 16px; line-height: 1.9; }
+
+/* ป้าย "เอกสารจาก …" บนหมวดที่ดึงมาจากเว็บอื่น (v1.67) */
+.dshare-src { display: inline-flex; align-items: center; gap: 5px; margin: 6px 0 4px; padding: 3px 12px; border-radius: 999px;
+              font-size: 13px; font-weight: 600; color: var(--blue); background: color-mix(in srgb, var(--blue) 9%, transparent);
+              text-decoration: none; max-width: 100%; }
+.dshare-src:hover { background: color-mix(in srgb, var(--blue) 15%, transparent); }
+.dshare-src .material-symbols-rounded { font-size: 16px; }
+.page-head .dshare-src { margin-top: 2px; }

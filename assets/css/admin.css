@@ -658,3 +658,18 @@ body[data-perm="1"] form[method="post" i] :is(button[type="submit"], button:not(
   border: 1px solid var(--border); text-decoration: none; color: var(--ink); font-size: 13.5px; }
 .my-access a:hover { border-color: var(--blue); background: color-mix(in srgb, var(--blue) 5%, transparent); }
 .my-access b { font-weight: 500; }
+
+/* ─── แบ่งปันหมวดเอกสารข้ามเว็บ (v1.67) ─── */
+.dshare-chip { display: inline-flex; align-items: center; gap: 4px; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+               background: color-mix(in srgb, var(--blue) 10%, transparent); color: var(--blue); white-space: nowrap; }
+.dshare-chip.is-out { background: rgba(52,168,83,.1); color: #1e7e34; }
+.dshare-chip.is-err { background: rgba(234,67,53,.1); color: var(--danger); }
+.dshare-box { display: grid; gap: 8px; padding: 12px 14px; border: 1px dashed var(--border); border-radius: 12px; background: var(--bg, #f8fafc); }
+.dshare-box > b { display: flex; align-items: center; gap: 6px; font-size: 14px; }
+.dshare-err { display: flex; align-items: flex-start; gap: 4px; margin-top: 4px; color: var(--danger); font-size: 12.5px; }
+.dshare-pull { display: inline-block; margin: 2px 8px 2px 0; padding: 1px 8px; border-radius: 8px; background: var(--card, #fff); border: 1px solid var(--border); }
+.dcat-row.is-mirror input[readonly] { background: var(--bg, #f4f6f8); color: var(--muted); }
+.dshare-pv { display: flex; gap: 14px; align-items: flex-start; margin-bottom: 12px; padding: 12px; border-radius: 12px; background: var(--bg, #f8fafc); }
+.dshare-pv h4 { font-size: 17px; }
+.dshare-fallback textarea { width: 100%; margin-top: 4px; }
+.dshare-interval { flex-wrap: wrap; border-top: 1px solid var(--border); padding-top: 12px; }

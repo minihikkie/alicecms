@@ -26,6 +26,8 @@ if (!empty($doc['category_id'])) {
     if ($row = $st->fetch()) $cat = $row + $cat;
 }
 $conf = docshelf_conf($cat);
+require_once __DIR__ . '/includes/doc-share.php';
+$srcBadge = docshare_badge($cat);
 $group = docshelf_group($doc, $conf);
 /* ชื่อไม่ซ้ำกับตัวแปรใน header.php (วงวนเมนูใช้ $isExt ทับค่าหลัง require) */
 $docIsExt = !empty($doc['ext_url']);
@@ -80,6 +82,7 @@ $catHref = $cat['id'] ? url('documents.php?cat=' . (int)$cat['id']) : url('docum
     <div class="ddoc-t">
       <span class="bk-kicker"><span class="material-symbols-rounded icon-sm" aria-hidden="true"><?= e($cat['icon'] ?: 'description') ?></span><?= e($cat['name']) ?></span>
       <h1 id="ddoc-t"><?= e($doc['title']) ?></h1>
+      <?= $srcBadge ?>
       <dl class="ddoc-meta">
         <?php if ($group !== ''): ?><div><dt>กลุ่ม</dt><dd><?= e($group) ?></dd></div><?php endif; ?>
         <div><dt>เผยแพร่</dt><dd><?= e(thai_date(docshelf_date($doc), false)) ?></dd></div>

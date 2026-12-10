@@ -169,7 +169,24 @@ CREATE TABLE IF NOT EXISTS doc_categories (
   book_conf TEXT NULL,
   cover VARCHAR(300) NULL,
   view_conf TEXT NULL,
-  sort_order INT NOT NULL DEFAULT 0
+  sort_order INT NOT NULL DEFAULT 0,
+  share_key VARCHAR(40) NOT NULL DEFAULT '',
+  src_url VARCHAR(600) NOT NULL DEFAULT '',
+  src_name VARCHAR(200) NOT NULL DEFAULT '',
+  src_home VARCHAR(300) NOT NULL DEFAULT '',
+  src_follow TINYINT(1) NOT NULL DEFAULT 1,
+  src_synced_at DATETIME NULL,
+  src_tried_at DATETIME NULL,
+  src_error VARCHAR(300) NOT NULL DEFAULT ''
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS doc_share_pulls (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  category_id INT NOT NULL,
+  site VARCHAR(300) NOT NULL DEFAULT '',
+  pulls INT NOT NULL DEFAULT 0,
+  last_at DATETIME NULL,
+  UNIQUE KEY uq_cat_site (category_id, site(190))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS doc_toc (
@@ -247,9 +264,11 @@ CREATE TABLE IF NOT EXISTS documents (
   summary VARCHAR(600) NOT NULL DEFAULT '',
   downloads INT NOT NULL DEFAULT 0,
   sort_order INT NOT NULL DEFAULT 0,
+  remote_id INT NULL,
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   INDEX idx_cat (category_id),
-  INDEX idx_cat_sort (category_id, sort_order)
+  INDEX idx_cat_sort (category_id, sort_order),
+  INDEX idx_cat_remote (category_id, remote_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS ita_items (

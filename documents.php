@@ -34,6 +34,11 @@ $cat_name = '';
 $catRow = null;
 foreach ($cats as $c) if ((int)$c['id'] === $cat) { $cat_name = $c['name']; $catRow = $c; }
 
+/* หมวดที่ดึงมาจากเว็บอื่น (v1.67): ป้าย "เอกสารจาก …" + ซิงก์ตามรอบหลังส่งหน้าเว็บเสร็จ */
+require_once __DIR__ . '/includes/doc-share.php';
+$srcBadge = $catRow ? docshare_badge($catRow) : '';
+if (array_filter($cats, 'docshare_is_mirror')) docshare_maybe_sync_later();
+
 /* หมวดที่ตั้งเป็น "สารบัญแบบหนังสือ" → แสดงเป็นเล่ม 3 ชั้น ชื่อเรียกชั้นตามรูปแบบเล่มของหมวด
    (ประมวล: ลักษณะ → บท → ฉบับแก้ไข · วารสาร: ปี → ฉบับ → บทความ ฯลฯ)
    ?view=list = ดูไฟล์ทั้งหมดของหมวดแบบเดิม · ค้นหาจากช่องค้นหาด้านบน = ผลค้นหาแบบรายการเหมือนเดิม
@@ -122,7 +127,7 @@ $base_qs = 'documents.php?' . http_build_query(array_filter(['cat' => $cat ?: nu
   <div class="page-head reveal">
     <div class="crumb"><a href="<?= e(url('index.php')) ?>">หน้าแรก</a> <span class="material-symbols-rounded icon-sm">chevron_right</span>
       <?php if ($cat_name !== ''): ?><a href="<?= e(url('documents.php')) ?>">เอกสารเผยแพร่</a> <span class="material-symbols-rounded icon-sm">chevron_right</span> <?= e($cat_name) ?><?php else: ?>เอกสารเผยแพร่<?php endif; ?></div>
-    <?php if (!$showBook && !$listCover && !$showShelf): ?><h1><?= e($page_title) ?></h1><?php endif; ?>
+    <?php if (!$showBook && !$listCover && !$showShelf): ?><h1><?= e($page_title) ?></h1><?= $srcBadge ?><?php endif; ?>
     <?php if ($isShelf): ?><p class="text-muted dshelf-lead">คู่มือ ระเบียบ วารสาร และเอกสารเผยแพร่ของหน่วยงาน — <?= number_format($total) ?> รายการ ใน <?= count($cats) ?> หมวด</p><?php endif; ?>
     <?php if ($isBookCat && !$showBook && !$listCover && ($_GET['view'] ?? '') === 'list'): ?>
     <a class="btn small mt-1" href="<?= e(url('documents.php?cat=' . $cat)) ?>"><span class="material-symbols-rounded icon-sm">menu_book</span>กลับไปดูแบบสารบัญ</a>
@@ -149,7 +154,7 @@ $base_qs = 'documents.php?' . http_build_query(array_filter(['cat' => $cat ?: nu
         </span>
         <?php endif; ?>
         <span class="dshelf-t"><?= e($c['name']) ?></span>
-        <span class="dshelf-m"><?= number_format((int)$c['n']) ?> รายการ<?php if ($isB): ?> <span class="dshelf-badge"><span class="material-symbols-rounded" aria-hidden="true">menu_book</span>สารบัญ</span><?php endif; ?></span>
+        <span class="dshelf-m"><?= number_format((int)$c['n']) ?> รายการ<?php if (docshare_is_mirror($c)): ?> <span class="dshelf-badge" title="เอกสารจาก <?= e($c['src_name']) ?>"><span class="material-symbols-rounded" aria-hidden="true">share</span><?= e(mb_strimwidth($c['src_name'] ?: 'เว็บอื่น', 0, 24, '…')) ?></span><?php endif; ?><?php if ($isB): ?> <span class="dshelf-badge"><span class="material-symbols-rounded" aria-hidden="true">menu_book</span>สารบัญ</span><?php endif; ?></span>
       </a>
       <?php endforeach; ?>
     </div>
@@ -209,6 +214,7 @@ $base_qs = 'documents.php?' . http_build_query(array_filter(['cat' => $cat ?: nu
       <span class="bk-kicker"><span class="material-symbols-rounded icon-sm" aria-hidden="true">menu_book</span>สารบัญเอกสาร</span>
       <h1 id="bk-title"><?= e($cat_name) ?></h1>
       <?php if (trim((string)($catRow['intro'] ?? '')) !== ''): ?><p class="bk-intro"><?= e($catRow['intro']) ?></p><?php endif; ?>
+      <?= $srcBadge ?>
       <?= docshelf_stat_boxes(docshelf_stat_items($vcAll, 'book', $commonStats('เอกสาร', (int)$catRow['n'], $bookUpdated) + [
         'l1'       => [$bookConf['l1'], number_format($bs['part']), ''],
         'l2'       => $bs['chapter'] ? [$bookConf['l2'], number_format($bs['chapter']), ''] : null,
@@ -290,6 +296,7 @@ $base_qs = 'documents.php?' . http_build_query(array_filter(['cat' => $cat ?: nu
       <span class="bk-kicker"><span class="material-symbols-rounded icon-sm" aria-hidden="true">auto_stories</span>ชั้นหนังสือ</span>
       <h1 id="dsh-title"><?= e($cat_name) ?></h1>
       <?php if (trim((string)($catRow['intro'] ?? '')) !== ''): ?><p class="bk-intro"><?= e($catRow['intro']) ?></p><?php endif; ?>
+      <?= $srcBadge ?>
       <?= docshelf_stat_boxes(docshelf_stat_items($shelfConf, 'shelf', [
         'groups'    => count($gLabels) > 1 ? [$gWord, number_format(count($gLabels)), ''] : null,
         'latest_no' => $latestNo !== '' ? ['ฉบับล่าสุด', $latestNo, ''] : null,
@@ -357,6 +364,7 @@ $base_qs = 'documents.php?' . http_build_query(array_filter(['cat' => $cat ?: nu
       <span class="bk-kicker"><span class="material-symbols-rounded icon-sm" aria-hidden="true"><?= e($catRow['icon'] ?: 'folder') ?></span>เอกสารเผยแพร่</span>
       <h1 id="cat-title"><?= e($cat_name) ?></h1>
       <?php if (trim((string)($catRow['intro'] ?? '')) !== ''): ?><p class="bk-intro"><?= e($catRow['intro']) ?></p><?php endif; ?>
+      <?= $srcBadge ?>
       <?= docshelf_stat_boxes(docshelf_stat_items($vcAll, 'list', $commonStats('เอกสาร', (int)$catRow['n'], $lastDoc))) ?>
       <div class="bk-cover-foot">
         <?php if ($lastDoc !== ''): ?><span class="text-muted"><span class="material-symbols-rounded icon-sm" aria-hidden="true">update</span> เพิ่มเอกสารล่าสุด <?= e(thai_date($lastDoc)) ?></span><?php endif; ?>
@@ -386,7 +394,7 @@ $base_qs = 'documents.php?' . http_build_query(array_filter(['cat' => $cat ?: nu
           <div class="lr-title"><?= e($d['title']) ?>
             <?php if (is_new($d['created_at'])): ?><span class="badge gold" style="font-size:11px;padding:2px 8px;">ใหม่</span><?php endif; ?>
           </div>
-          <div class="lr-date"><?= e($d['cat_name'] ?: 'ทั่วไป') ?> · <?php if ($isExt): ?><span class="material-symbols-rounded icon-sm" style="vertical-align:-3px;">link</span> ลิงก์ภายนอก<?php else: ?><?= e(strtoupper((string)$d['ext'])) ?> · <?= e(format_bytes((int)$d['file_size'])) ?><?php endif; ?> · <?= e(thai_date($d['created_at'])) ?><?php if ((int)$d['downloads'] > 0): ?> · เปิด <?= number_format((int)$d['downloads']) ?> ครั้ง<?php endif; ?></div>
+          <div class="lr-date"><?= e($d['cat_name'] ?: 'ทั่วไป') ?> · <?php if ($isExt && docshelf_filemeta($d) === 'ลิงก์ภายนอก'): ?><span class="material-symbols-rounded icon-sm" style="vertical-align:-3px;">link</span> ลิงก์ภายนอก<?php else: ?><?= e(docshelf_filemeta($d)) ?><?php endif; ?> · <?= e(thai_date($d['created_at'])) ?><?php if ((int)$d['downloads'] > 0): ?> · เปิด <?= number_format((int)$d['downloads']) ?> ครั้ง<?php endif; ?></div>
         </div>
       </a>
       <span class="doc-row-acts">

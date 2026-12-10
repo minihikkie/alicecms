@@ -208,7 +208,8 @@ function docshelf_cover(array $d, array $cat, string $cls = ''): string {
 
 /** ข้อความชนิด/ขนาดไฟล์ */
 function docshelf_filemeta(array $d): string {
-    if (!empty($d['ext_url'])) return 'ลิงก์ภายนอก';
+    /* เอกสารจากเว็บอื่น (v1.67) เก็บเป็นลิงก์ไปเว็บเจ้าของ แต่รู้ชนิด/ขนาดไฟล์จริง */
+    if (!empty($d['ext_url']) && (($d['remote_id'] ?? null) === null || ($d['ext'] ?? 'link') === 'link')) return 'ลิงก์ภายนอก';
     return strtoupper((string)$d['ext']) . ((int)$d['file_size'] > 0 ? ' · ' . format_bytes((int)$d['file_size']) : '');
 }
 

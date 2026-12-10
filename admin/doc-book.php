@@ -17,6 +17,11 @@ require_once APP_ROOT . '/includes/doc-book.php';
 $catId = (int)($_GET['cat'] ?? $_POST['cat'] ?? 0);
 $cat = docbook_category($catId);
 if (!$cat) { flash_set('danger', 'ไม่พบหมวดเอกสาร'); redirect('admin/documents.php'); }
+/* หมวดที่ดึงมาจากเว็บอื่น — สารบัญมาจากเว็บต้นทาง (ซิงก์ทับทุกรอบ) แก้ที่นี่ไม่ได้ */
+if (trim((string)($cat['src_url'] ?? '')) !== '') {
+    flash_set('danger', 'หมวด «' . $cat['name'] . '» ดึงมาจากเว็บอื่น — จัดการสารบัญที่เว็บต้นทาง แล้วระบบจะซิงก์มาให้เอง');
+    redirect('admin/documents.php');
+}
 $self = 'admin/doc-book.php?cat=' . $catId;
 $conf  = docbook_conf($cat);
 $kinds = docbook_kinds($conf);

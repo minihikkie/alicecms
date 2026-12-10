@@ -606,6 +606,29 @@ function run_migrations(PDO $pdo, ?callable $log = null): void {
     }
     $log("= roles (ตาราง)");
 
+    /* v1.67.0 — แบ่งปันหมวดเอกสารข้ามเว็บ (includes/doc-share.php)
+       ฝั่งเจ้าของ: share_key ไม่ว่าง = เปิดให้เว็บอื่นดึง · ฝั่งผู้นำไปแสดง: src_url = ลิงก์แบ่งปันของต้นทาง
+       เอกสารที่ซิงก์มามี remote_id = id ที่เว็บต้นทาง (ไฟล์ไม่คัดลอก ลิงก์ไปเว็บเจ้าของ) */
+    migr_add_col($pdo, 'doc_categories', 'share_key',     "share_key VARCHAR(40) NOT NULL DEFAULT ''", $log);
+    migr_add_col($pdo, 'doc_categories', 'src_url',       "src_url VARCHAR(600) NOT NULL DEFAULT ''", $log);
+    migr_add_col($pdo, 'doc_categories', 'src_name',      "src_name VARCHAR(200) NOT NULL DEFAULT ''", $log);
+    migr_add_col($pdo, 'doc_categories', 'src_home',      "src_home VARCHAR(300) NOT NULL DEFAULT ''", $log);
+    migr_add_col($pdo, 'doc_categories', 'src_follow',    "src_follow TINYINT(1) NOT NULL DEFAULT 1", $log);
+    migr_add_col($pdo, 'doc_categories', 'src_synced_at', "src_synced_at DATETIME NULL", $log);
+    migr_add_col($pdo, 'doc_categories', 'src_tried_at',  "src_tried_at DATETIME NULL", $log);
+    migr_add_col($pdo, 'doc_categories', 'src_error',     "src_error VARCHAR(300) NOT NULL DEFAULT ''", $log);
+    migr_add_col($pdo, 'documents',      'remote_id',     "remote_id INT NULL", $log);
+    $add_index('documents', 'idx_cat_remote', 'category_id, remote_id');
+    $pdo->exec("CREATE TABLE IF NOT EXISTS doc_share_pulls (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  category_id INT NOT NULL,
+  site VARCHAR(300) NOT NULL DEFAULT '',
+  pulls INT NOT NULL DEFAULT 0,
+  last_at DATETIME NULL,
+  UNIQUE KEY uq_cat_site (category_id, site(190))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+    $log("= doc_share_pulls (ตาราง)");
+
     /* settings เริ่มต้นใหม่ (เพิ่มเฉพาะที่ยังไม่มี) */
     $ins = $pdo->prepare('INSERT IGNORE INTO settings (skey, sval) VALUES (?, ?)');
     $ins->execute(['a11y_bar', '1']);

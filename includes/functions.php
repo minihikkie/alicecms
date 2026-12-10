@@ -50,6 +50,8 @@ function canonical_php_redirect(string $requestUri, string $queryString = ''): ?
 }
 
 function url(string $path = ''): string {
+    /* URL เต็มอยู่แล้ว (เช่น ภาพปกที่แสดงจากเว็บเจ้าของเอกสาร v1.67) → ใช้ตามนั้น ไม่ต่อ BASE_URL */
+    if (preg_match('#^https?://#i', $path)) return $path;
     $p = ltrim($path, '/');
     /* ตัด .php ออกเฉพาะหน้าสาธารณะระดับราก และหน้าหลังบ้านใน admin/
        ไม่แตะโฟลเดอร์ย่อยอื่น เช่น assets/, uploads/ (ไม่ใช่ .php อยู่แล้ว) */
@@ -70,8 +72,32 @@ function url(string $path = ''): string {
     return rtrim(BASE_URL, '/') . '/' . $p;
 }
 
+/**
+ * ส่ง Content-Security-Policy (เรียกซ้ำได้ — header() แทนที่ค่าเดิม)
+ * $img / $connect = origin เพิ่มเติม เช่น https://criminalaffairs.police.go.th
+ * รับเฉพาะรูป scheme://host[:port] เท่านั้น — กันค่าจากฐานข้อมูลแทรกคำสั่ง CSP อื่น (; หรือช่องว่าง)
+ */
+function csp_send(array $img = [], array $connect = []): void {
+    $clean = function (array $list): string {
+        $ok = [];
+        foreach ($list as $o) {
+            $o = strtolower(trim((string)$o));
+            if (preg_match('#^https?://[a-z0-9.-]+(:\d{1,5})?$#', $o)) $ok[$o] = true;
+        }
+        return $ok ? ' ' . implode(' ', array_keys($ok)) : '';
+    };
+    $connectSrc = $connect ? "connect-src 'self'" . $clean($connect) . '; ' : '';
+    header("Content-Security-Policy: default-src 'self'; img-src 'self' data: https://*.ggpht.com https://*.ytimg.com" . $clean($img) . '; '
+         . $connectSrc
+         . "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+         . "font-src https://fonts.gstatic.com; script-src 'self' 'nonce-" . CSP_NONCE . "'; "
+         . "frame-src 'self' https://www.youtube-nocookie.com https://www.youtube.com https://www.google.com https://maps.google.com https://www.facebook.com https://www.tiktok.com; "
+         . "base-uri 'self'; frame-ancestors 'self'; form-action 'self'; object-src 'none'");
+}
+
 /** URL แบบเต็ม (มี scheme + host) — ใช้กับ canonical, Open Graph, sitemap, RSS */
 function abs_url(string $path = ''): string {
+    if (preg_match('#^https?://#i', $path)) return $path;
     $scheme = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https' : 'http';
     $host = $_SERVER['HTTP_HOST'] ?? 'localhost';
     return $scheme . '://' . $host . url($path);

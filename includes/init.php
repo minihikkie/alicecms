@@ -117,12 +117,9 @@ if (is_https()) {
 header('X-Frame-Options: SAMEORIGIN');
 header('X-Content-Type-Options: nosniff');
 header('Referrer-Policy: strict-origin-when-cross-origin');
-/* frame-src อนุญาตเฉพาะ YouTube และ Google Maps (เนื้อหาฝังที่ระบบรองรับเท่านั้น) */
-header("Content-Security-Policy: default-src 'self'; img-src 'self' data: https://*.ggpht.com https://*.ytimg.com; "
-     . "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
-     . "font-src https://fonts.gstatic.com; script-src 'self' 'nonce-" . CSP_NONCE . "'; "
-     . "frame-src 'self' https://www.youtube-nocookie.com https://www.youtube.com https://www.google.com https://maps.google.com https://www.facebook.com https://www.tiktok.com; "
-     . "base-uri 'self'; frame-ancestors 'self'; form-action 'self'; object-src 'none'");
+/* frame-src อนุญาตเฉพาะ YouTube และ Google Maps (เนื้อหาฝังที่ระบบรองรับเท่านั้น)
+   ส่งอีกครั้งหลังต่อฐานข้อมูลได้ (csp_send) เพื่อเพิ่มโดเมนของเว็บที่แบ่งปันเอกสารมาให้ (ภาพปก) */
+csp_send();
 
 /* ─── เชื่อมต่อฐานข้อมูล (PDO + prepared statements เท่านั้น) ─── */
 try {
@@ -140,6 +137,11 @@ try {
     exit('ไม่สามารถเชื่อมต่อฐานข้อมูลได้ กรุณาตรวจสอบการตั้งค่าใน config.php');
 }
 
+/* ภาพปกของหมวดที่ดึงมาจากเว็บอื่น (v1.67) แสดงจากเว็บเจ้าของโดยตรง — อนุญาตเฉพาะโดเมนที่ผูกไว้ */
+if (($csp_share = trim(setting('docshare_hosts'))) !== '') {
+    csp_send(preg_split('/\s+/', $csp_share));
+}
+
 /* ─── URL สวย: ถ้าเข้ามาด้วย .php ให้ส่งต่อไปแบบไม่มี .php (301 ถาวร) ───
    ทำฝั่ง PHP ไม่ใช่ .htaccess เพราะ PHP รู้ค่า BASE_URL แน่นอน (รองรับติดตั้งในโฟลเดอร์ย่อย)
    ส่วน RewriteRule R=301 ที่ไม่มี RewriteBase จะสร้าง URL เพี้ยน (พิสูจน์กับ Apache จริงแล้ว)
@@ -147,7 +149,8 @@ try {
    ไม่วนลูป: /news.php → 301 → /news → .htaccess rewrite ภายในเป็น news.php
    รอบหลัง REQUEST_URI คือ "/news" ไม่มี .php เงื่อนไขจึงไม่เข้าอีก
    เฉพาะ GET/HEAD — ถ้า 301 ตอน POST ข้อมูลในฟอร์มจะหาย */
-if (in_array($_SERVER['REQUEST_METHOD'] ?? 'GET', ['GET', 'HEAD'], true)) {
+/* ลิงก์แบ่งปันเอกสาร (doc-share.php) ไม่ redirect — เบราว์เซอร์ที่ดึงข้ามโดเมน (CORS) ตาม 301 ที่ไม่มี header อนุญาตไม่ได้ */
+if (!defined('NO_CANONICAL_REDIRECT') && in_array($_SERVER['REQUEST_METHOD'] ?? 'GET', ['GET', 'HEAD'], true)) {
     $canonical = canonical_php_redirect(
         (string)($_SERVER['REQUEST_URI'] ?? ''),
         (string)($_SERVER['QUERY_STRING'] ?? '')
