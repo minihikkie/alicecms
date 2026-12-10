@@ -2,6 +2,7 @@
 /** search.php — ค้นหารวมทั้งเว็บ (ข่าว + เอกสาร + จัดซื้อจัดจ้าง) */
 define('PUBLIC_PAGE', 'search');
 require __DIR__ . '/includes/init.php';
+require_once __DIR__ . '/includes/doc-shelf.php';
 
 $q = mb_substr(trim((string)($_GET['q'] ?? '')), 0, 120);
 $posts = $docs = $procs = [];
@@ -68,7 +69,7 @@ require __DIR__ . '/includes/header.php';
       <?php foreach ($docs as $d): ?>
       <a class="list-row" href="<?= e(url('download.php?id=' . $d['id'])) ?>">
         <div class="lr-icon" style="background:rgba(234,67,53,.08);color:var(--danger);"><span class="material-symbols-rounded">picture_as_pdf</span></div>
-        <div><div class="lr-title"><?= e($d['title']) ?></div><div class="lr-date"><?= e($d['cat_name'] ?: 'ทั่วไป') ?> · <?= e(format_bytes((int)$d['file_size'])) ?></div></div>
+        <div><div class="lr-title"><?= e($d['title']) ?></div><div class="lr-date"><?= e($d['cat_name'] ?: 'ทั่วไป') ?> · <?= e(docshelf_filemeta($d)) ?></div></div>
       </a>
       <?php endforeach; ?>
     </div>

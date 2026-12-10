@@ -1,6 +1,7 @@
 <?php
 /** section: เอกสารเผยแพร่ (section เด่น) — ค้นหา + การ์ดหมวด (นับจริง) + เอกสารล่าสุด 4 */
 if (!defined('APP_ROOT')) exit('Forbidden');
+require_once APP_ROOT . '/includes/doc-shelf.php';
 
 $cats = db()->query('SELECT c.*, (SELECT COUNT(*) FROM documents d WHERE d.category_id = c.id) AS n
                      FROM doc_categories c ORDER BY c.sort_order ASC, c.id ASC')->fetchAll();
@@ -53,7 +54,7 @@ $style_css = [
           <div class="lr-title"><?= e($d['title']) ?>
             <?php if (is_new($d['created_at'])): ?><span class="badge gold" style="font-size:11px;padding:2px 8px;">ใหม่</span><?php endif; ?>
           </div>
-          <div class="lr-date"><?= e($d['cat_name'] ?: 'ทั่วไป') ?> · <?= e(strtoupper((string)$d['ext'])) ?> · <?= e(format_bytes((int)$d['file_size'])) ?></div>
+          <div class="lr-date"><?= e($d['cat_name'] ?: 'ทั่วไป') ?> · <?= e(docshelf_filemeta($d)) ?></div>
         </div>
         <span class="btn small" style="flex-shrink:0;"><span class="material-symbols-rounded icon-sm">download</span></span>
       </a>
